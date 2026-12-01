@@ -126,7 +126,7 @@ class NativeGamepadMapper(private val context: Context) {
 
         fun resetAll() {
             synchronized(syncLock) {
-                instance?.stopGyroListener()
+                instance?.resetGyroState()
                 instance?.cancelAllActiveInteractions()
                 instance?.pointers?.forEach {
                     if (it.isActive) {
@@ -265,35 +265,61 @@ class NativeGamepadMapper(private val context: Context) {
     @Volatile private var screenInsetRight = 0.0
 
     // ==================== NATIVE GYRO AIMING ====================
-    @Volatile var gyroSensitivity: Float = 0f
-    @Volatile var gyroInvertX: Boolean = false
-    @Volatile var gyroInvertY: Boolean = false
-    @Volatile var gyroDeadzone: Float = 0.02f
+    // Gyro output is added to the right-stick input and goes through the SAME processStick /
+    // touch-injection path as a physical stick (no second input engine). GyroProcessor does the
+    // sensor math; GyroActivation decides when it is allowed to affect the camera.
+    private val gyroProcessor = GyroProcessor()
+    private val gyroActivation = GyroActivation()
+    @Volatile private var gyroConfig = GyroConfig()
     @Volatile private var latestGyroX: Float = 0f
     @Volatile private var latestGyroY: Float = 0f
     @Volatile private var currentRawRx: Float = 0f
     @Volatile private var currentRawRy: Float = 0f
     @Volatile private var isGyroActive: Boolean = false
+    // Once the physical stick is idle, gyro output this small or smaller is treated as zero.
+    private val gyroOutputDeadzone = 0.01f
 
     private var sensorManager: SensorManager? = null
     private var gyroSensor: Sensor? = null
     @Volatile private var isGyroRegistered = false
     private val sensorLock = Any()
 
+    /** True when this device has a hardware gyroscope. */
+    fun hasGyroSensor(): Boolean {
+        if (sensorManager == null) sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        return sensorManager?.getDefaultSensor(Sensor.TYPE_GYROSCOPE) != null
+    }
+
     private val gyroEventListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent?) {
             if (event?.sensor?.type == Sensor.TYPE_GYROSCOPE) {
                 val vals = event.values ?: return
-                if (vals.size >= 3) {
-                    handleGyroSensorEvent(vals[0], vals[1], vals[2])
-                }
+                if (vals.size >= 3) handleGyroSensorEvent(vals[0], vals[1], vals[2], event.timestamp)
             }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
+    /**
+     * Reconcile sensor registration with config + activation state. The sensor is registered
+     * ONLY while gyro is actually allowed to move the camera, so inactive/disabled gyro costs
+     * no sensor processing or battery. Safe to call from any thread.
+     */
+    private fun updateGyroState() {
+        val cfg = gyroConfig
+        val shouldRun = gyroActivation.isActive(cfg) && TouchInjectionPlugin.touchService != null
+        if (shouldRun) startGyroListener() else stopGyroListener()
+    }
+
     fun startGyroListener() {
+        if (isGyroRegistered) return
+        // Lock order is always syncLock -> sensorLock. Reset filter state BEFORE taking
+        // sensorLock so this method can never invert that order (deadlock).
+        synchronized(syncLock) {
+            gyroProcessor.config = gyroConfig
+            gyroProcessor.reset(android.os.SystemClock.elapsedRealtimeNanos())
+        }
         synchronized(sensorLock) {
             if (isGyroRegistered) return
             try {
@@ -311,9 +337,10 @@ class NativeGamepadMapper(private val context: Context) {
                         stickAidlHandler
                     ) ?: false
                     isGyroRegistered = registered
-                    Log.i(TAG, "Native gyro sensor registered on stickAidlHandler: $registered (sensitivity=$gyroSensitivity)")
+                    Log.i(TAG, "Native gyro sensor registered: $registered (mode=${gyroConfig.activationMode})")
                 } else {
                     Log.w(TAG, "Native gyro sensor not available on this device")
+                    emitGyroStatus("unsupported")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to register native gyro listener", e)
@@ -322,65 +349,69 @@ class NativeGamepadMapper(private val context: Context) {
     }
 
     fun stopGyroListener() {
+        val wasRegistered: Boolean
         synchronized(sensorLock) {
-            if (!isGyroRegistered) return
-            try {
-                sensorManager?.unregisterListener(gyroEventListener)
+            wasRegistered = isGyroRegistered
+            if (wasRegistered) {
+                try {
+                    sensorManager?.unregisterListener(gyroEventListener)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to unregister native gyro listener", e)
+                }
                 isGyroRegistered = false
-                latestGyroX = 0f
-                latestGyroY = 0f
-                isGyroActive = false
-                Log.i(TAG, "Native gyro sensor unregistered")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to unregister native gyro listener", e)
             }
         }
-    }
-
-    fun getOrientationAdjustedGyro(gx: Float, gy: Float, gz: Float, rotation: Int): Pair<Float, Float> {
-        return when (rotation) {
-            Surface.ROTATION_90 -> Pair(-gy, gx)   // Standard Landscape: -Y is turn right (X+), +X is tilt down (Y+)
-            Surface.ROTATION_270 -> Pair(gy, -gx)  // Reverse Landscape
-            Surface.ROTATION_180 -> Pair(-gx, -gy) // Reverse Portrait
-            else -> Pair(gz, gx)                  // Portrait
-        }
-    }
-
-    private fun handleGyroSensorEvent(gx: Float, gy: Float, gz: Float) {
-        if (gyroSensitivity <= 0f) return
-
-        val rotation = try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                context.display?.rotation ?: Surface.ROTATION_90
-            } else {
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_90
-            }
-        } catch (_: Exception) {
-            Surface.ROTATION_90
-        }
-
-        val (screenGyroX, screenGyroY) = getOrientationAdjustedGyro(gx, gy, gz, rotation)
-        val rawMag = sqrt(screenGyroX * screenGyroX + screenGyroY * screenGyroY)
-
-        if (rawMag < gyroDeadzone) {
+        if (wasRegistered || latestGyroX != 0f || latestGyroY != 0f) {
+            // Remove gyro's contribution and let the stick release if the physical stick is idle.
             latestGyroX = 0f
             latestGyroY = 0f
-            if (isGyroActive) {
-                isGyroActive = false
-                dispatchGyroStickUpdate()
-            }
-            return
+            isGyroActive = false
+            try { dispatchGyroStickUpdate() } catch (_: Exception) {}
+            Log.i(TAG, "Native gyro sensor unregistered")
         }
+    }
 
-        val signX = if (gyroInvertX) -1f else 1f
-        val signY = if (gyroInvertY) -1f else 1f
+    /** Called when the game/profile/service changes: forget toggle/hold state and stop sensing. */
+    fun resetGyroState() {
+        gyroActivation.reset()
+        stopGyroListener()
+    }
 
-        latestGyroX = (screenGyroX * gyroSensitivity * signX).coerceIn(-1f, 1f)
-        latestGyroY = (screenGyroY * gyroSensitivity * signY).coerceIn(-1f, 1f)
-        isGyroActive = true
+    private fun emitGyroStatus(status: String) {
+        try { TouchInjectionPlugin.emitDiagnosticLog("[GYRO] $status") } catch (_: Exception) {}
+    }
 
-        dispatchGyroStickUpdate()
+    private fun currentDisplayRotation(): Int = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            context.display?.rotation ?: Surface.ROTATION_90
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_90
+        }
+    } catch (_: Exception) {
+        Surface.ROTATION_90
+    }
+
+    private fun handleGyroSensorEvent(gx: Float, gy: Float, gz: Float, timestampNanos: Long) {
+        synchronized(syncLock) {
+            if (!isGyroRegistered) return
+            val cfg = gyroConfig
+            // Defensive: if activation was lost between events, drop out immediately.
+            if (!gyroActivation.isActive(cfg)) return
+
+            val moving = gyroProcessor.process(gx, gy, gz, currentDisplayRotation(), timestampNanos)
+            latestGyroX = gyroProcessor.outX
+            latestGyroY = gyroProcessor.outY
+            if (!moving) {
+                if (isGyroActive) {
+                    isGyroActive = false
+                    dispatchGyroStickUpdate()
+                }
+                return
+            }
+            isGyroActive = true
+            dispatchGyroStickUpdate()
+        }
     }
 
     private fun findGyroAreaMapping(): JSONObject? {
@@ -414,11 +445,26 @@ class NativeGamepadMapper(private val context: Context) {
         }
     }
 
+    /** True while the virtual-button node with this id is producing touch (hold/toggle/turbo/swipe/macro/gesture). */
+    private fun isMappingNodeActive(nodeId: String): Boolean {
+        if (nodeId.isEmpty()) return false
+        if (toggleState[nodeId] == true) return true
+        if (turboRunnables.containsKey(nodeId)) return true
+        if (activeSwipePointers.containsKey(nodeId) || activeMacroPointers.containsKey(nodeId) || activeGesturePointers.containsKey(nodeId)) return true
+        val holdPrefix = "hold_${nodeId}_"
+        return pointers.any { it.isActive && it.virtualKey?.startsWith(holdPrefix) == true }
+    }
+
     fun buildMapCache() {
         buttonMapCache.clear()
         triggerMapCache.clear()
-        val jsonStr = GamepadListenerService.activeProfileJson ?: return
-        if (jsonStr.isEmpty() || jsonStr == "{}") return
+        val jsonStr = GamepadListenerService.activeProfileJson
+        if (jsonStr == null || jsonStr.isEmpty() || jsonStr == "{}") {
+            // No active profile: gyro must not keep running.
+            gyroConfig = GyroConfig()
+            resetGyroState()
+            return
+        }
 
         try {
             val root = JSONObject(jsonStr)
@@ -427,16 +473,10 @@ class NativeGamepadMapper(private val context: Context) {
             screenInsetLeft = root.optDouble("screenInsetLeft", 0.0).coerceIn(0.0, 45.0)
             screenInsetRight = root.optDouble("screenInsetRight", 0.0).coerceIn(0.0, 45.0)
 
-            gyroSensitivity = root.optDouble("gyroSensitivity", 0.0).toFloat().coerceIn(0f, 10f)
-            gyroInvertX = root.optBoolean("gyroInvertX", false)
-            gyroInvertY = root.optBoolean("gyroInvertY", false)
-            gyroDeadzone = root.optDouble("gyroDeadzone", 0.02).toFloat().coerceIn(0.001f, 0.5f)
-
-            if (gyroSensitivity > 0f) {
-                startGyroListener()
-            } else {
-                stopGyroListener()
-            }
+            gyroActivation.reset()
+            gyroConfig = parseGyroConfig(root)
+            gyroProcessor.config = gyroConfig
+            updateGyroState()
 
             macroDefinitions.clear()
             macroTriggerMap.clear()
@@ -588,9 +628,9 @@ class NativeGamepadMapper(private val context: Context) {
 
         val deadzone = mapping.optDouble("deadzone", 0.12).toFloat()
         // If pointer is right stick (id == 1) and physical stick is in deadzone while gyro is active,
-        // use gyroDeadzone to allow ultra-fine sniper micro-aiming without requiring large tilts.
+        // use gyroOutputDeadzone to allow ultra-fine sniper micro-aiming without requiring large tilts.
         val effectiveDeadzone = if (pointer.id == 1 && currentRawRx == 0f && currentRawRy == 0f && isGyroActive) {
-            gyroDeadzone
+            gyroOutputDeadzone
         } else {
             deadzone
         }
@@ -799,6 +839,13 @@ class NativeGamepadMapper(private val context: Context) {
             }
             lastState.keys.removeAll { it.endsWith(gamepadIndex.toString()) }
             smoothedAxes[gamepadIndex].fill(0f)
+            if (gamepadIndex == 0) {
+                // Primary controller gone: hold/toggle/ADS state can no longer be trusted.
+                currentRawRx = 0f
+                currentRawRy = 0f
+                gyroActivation.onControllerLost()
+                updateGyroState()
+            }
             Log.i(TAG, "Gamepad $gamepadIndex reset (hotplug)")
         }
     }
@@ -806,6 +853,25 @@ class NativeGamepadMapper(private val context: Context) {
     // ==================== HANDLE BUTTON ====================
 
     fun handleButton(gamepadIndex: Int, buttonName: String, isDown: Boolean) {
+        // Gyro activation sees every physical button first, regardless of mappings, then the
+        // normal mapping logic runs, then mapping-based activation is re-evaluated.
+        synchronized(syncLock) {
+            val cfg = gyroConfig
+            if (cfg.enabled) gyroActivation.onButton(cfg, buttonName, isDown)
+        }
+        handleButtonInternal(gamepadIndex, buttonName, isDown)
+        synchronized(syncLock) {
+            val cfg = gyroConfig
+            if (cfg.enabled) {
+                if (cfg.activationMode == GyroConfig.MODE_MAPPING) {
+                    gyroActivation.setMappingActive(isMappingNodeActive(cfg.activationMappingId))
+                }
+                updateGyroState()
+            }
+        }
+    }
+
+    private fun handleButtonInternal(gamepadIndex: Int, buttonName: String, isDown: Boolean) {
         synchronized(syncLock) {
             if (gamepadIndex !in 0..3) return
             val offset = gamepadIndex * 16
